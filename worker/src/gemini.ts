@@ -9,7 +9,18 @@ import type { GeminiResult, MediaPart } from './types';
 // (`gemini-2.0-flash-001`, `gemini-2.0-flash-lite`) had been retired by Google
 // and returned 404 — with the primary also hiccupping on that one email, the
 // whole chain was dead. See research/2026-09-02-covington-got-talent-processing-failure.md.
-export const MODELS = ['gemini-2.5-flash', 'gemini-2.5-flash-lite'];
+//
+// It happened again on 2026-11-30: `gemini-2.5-flash-lite` started returning
+// 404 "no longer available to new users", and `gemini-2.5-flash` (deprecated;
+// Google routes it to gemini-3.5-flash-lite from 2026-12-01) returned invalid
+// JSON twice on a PTA newsletter, so the chain was dead again. Replaced with
+// Google's current Flash (quality-first primary, same tier as before) and the
+// Flash-Lite model Google designates as 2.5 Flash's replacement (fast, cheap
+// fallback). Both replayed on the real failing newsletter and the regression
+// samples before switching; gemini-3.8-flash was rejected (timed out at 90s
+// on the text-only sample). See research/2026-11-30-gemini-all-models-failed-investigation.md.
+// Check https://ai.google.dev/gemini-api/docs/deprecations before changing.
+export const MODELS = ['gemini-3.6-flash', 'gemini-3.5-flash-lite'];
 
 /**
  * Parse a model's response text into an object. Tolerant of the small
@@ -101,7 +112,7 @@ Content: ${text}`;
 	const modelsToTry = options.forceModel ? [options.forceModel] : MODELS;
 	const source = options.source || 'unknown';
 
-	// Every failed attempt, in order, e.g. "gemini-2.5-flash#1: HTTP 503 (...)".
+	// Every failed attempt, in order, e.g. "gemini-3.6-flash#1: HTTP 503 (...)".
 	// The 2026-11-30 alert only ever showed the LAST model's failure as a bare
 	// "no usable response", which made the root cause undiagnosable from the
 	// alert alone. Now every model's actual reason reaches the alert.

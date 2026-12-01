@@ -343,12 +343,12 @@ describe('/admin/extract — diagnostic replay of the production extraction', ()
 			const u = String(url);
 			urls.push(u);
 			if (u.includes('generativelanguage.googleapis.com')) {
-				if (u.includes('gemini-2.5-flash:')) {
+				if (u.includes('gemini-3.6-flash:')) {
 					return new Response('{"error":{"code":503,"status":"UNAVAILABLE","message":"overloaded"}}', { status: 503 });
 				}
 				return new Response(
 					JSON.stringify({
-						modelVersion: 'gemini-2.5-flash-lite',
+						modelVersion: 'gemini-3.5-flash-lite',
 						candidates: [{ content: { parts: [{ text: JSON.stringify({ events: [{ Title: 'Secret Party', Date: 'Dec 4, 2026' }], summary: 'private summary' }) }] } }],
 					}),
 					{ status: 200 }
@@ -373,8 +373,8 @@ describe('/admin/extract — diagnostic replay of the production extraction', ()
 		const body = JSON.parse(raw);
 		expect(body.ok).toBe(true);
 		expect(body.eventCount).toBe(1);
-		expect(body.model).toBe('gemini-2.5-flash-lite');
-		expect(body.modelVersion).toBe('gemini-2.5-flash-lite');
+		expect(body.model).toBe('gemini-3.5-flash-lite');
+		expect(body.modelVersion).toBe('gemini-3.5-flash-lite');
 		expect(body.failures).toHaveLength(2);
 		expect(body.failures[0]).toContain('HTTP 503');
 		expect(urls.some((u) => u.includes('api.resend.com'))).toBe(false);

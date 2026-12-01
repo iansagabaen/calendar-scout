@@ -51,7 +51,13 @@ describe('callGeminiVisionAI — resilience', () => {
 	it('drops the deprecated gemini-2.0-flash-* model names', () => {
 		expect(MODELS).not.toContain('gemini-2.0-flash-001');
 		expect(MODELS).not.toContain('gemini-2.0-flash-lite');
-		expect(MODELS[0]).toBe('gemini-2.5-flash');
+		expect(MODELS[0]).toBe('gemini-3.6-flash');
+	});
+
+	it('drops the gemini-2.5-* models (2.5-flash-lite 404s for this key; 2.5-flash is deprecated, see 2026-11-30)', () => {
+		expect(MODELS).not.toContain('gemini-2.5-flash');
+		expect(MODELS).not.toContain('gemini-2.5-flash-lite');
+		expect(MODELS).toEqual(['gemini-3.6-flash', 'gemini-3.5-flash-lite']);
 	});
 
 	it('asks Gemini for strictly valid JSON (generationConfig.responseMimeType)', async () => {
