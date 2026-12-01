@@ -225,6 +225,7 @@ is fine; contacting a Scout user cold is not. See
 - [x] **Alerts can't trip the breaker:** alerts to you have their own budget, one per kind of problem per 30 minutes with a count of held-back repeats ([doc](../research/2026-11-30-pre-launch-safety-fixes.md#alerts-to-ian-their-own-budget)).
 - [x] **First-time sender during an AI outage** now gets an honest "I had trouble reading that one just now... nothing went wrong on your side" message, not "no events" ([doc](../research/2026-11-30-pre-launch-safety-fixes.md#fix-2--first-time-sender-during-an-ai-outage)).
 - [x] **Nightly warning before Google retires a model,** plus `GET /admin/model-health` on demand ([doc](../research/2026-11-30-pre-launch-safety-fixes.md#fix-3--nightly-warning-before-google-retires-a-model)).
+- [x] **Daily email cap (added Dec 1, Version `dd3fe1d9`):** Resend Free allows 100 emails a day, so Scout now stops replies at 90 a day (10 kept for alerts to you), bounces later forwards with "try again tomorrow", and emails you once; keep each send batch under about 90 replies per UTC day while on Resend Free ([doc](../research/2026-12-01-daily-send-cap.md)).
 
 The notes below are the original Nov 24 read and describe the code as it was then.
 
