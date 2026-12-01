@@ -219,6 +219,15 @@ is fine; contacting a Scout user cold is not. See
 
 ## 6. Before you hit send: launch-readiness check
 
+### Fixed on Nov 30 (live, Version `c1706754`; details in [the fixes doc](../research/2026-11-30-pre-launch-safety-fixes.md))
+
+- [x] **Breaker no longer pauses everyone:** a busy address (more than 8 replies in 10 min or 30 a day) is throttled alone for 1 hour, auto-replies are skipped by header, and the global 100/hour cap now resumes by itself after 1 hour ([doc](../research/2026-11-30-pre-launch-safety-fixes.md#fix-1--the-safety-switch-circuit-breaker)).
+- [x] **Alerts can't trip the breaker:** alerts to you have their own budget, one per kind of problem per 30 minutes with a count of held-back repeats ([doc](../research/2026-11-30-pre-launch-safety-fixes.md#alerts-to-ian-their-own-budget)).
+- [x] **First-time sender during an AI outage** now gets an honest "I had trouble reading that one just now... nothing went wrong on your side" message, not "no events" ([doc](../research/2026-11-30-pre-launch-safety-fixes.md#fix-2--first-time-sender-during-an-ai-outage)).
+- [x] **Nightly warning before Google retires a model,** plus `GET /admin/model-health` on demand ([doc](../research/2026-11-30-pre-launch-safety-fixes.md#fix-3--nightly-warning-before-google-retires-a-model)).
+
+The notes below are the original Nov 24 read and describe the code as it was then.
+
 I read the code only (commit `8f17c00`, Oct 16, the latest deploy). I did not log into
 any dashboard or enter any credential.
 
@@ -367,8 +376,8 @@ day or two) even though the likelier outcome is smaller.
    pre-test with a second address.
 4. Run the "verify" boxes in section 6, especially Gemini quota, Resend's sending limit
    and the nightly self-test.
-5. Decide about the breaker's same-address limit, and the misleading first-time fallback
-   during an outage. Neither was changed.
+5. ~~Decide about the breaker's same-address limit, and the misleading first-time fallback
+   during an outage.~~ Both fixed Nov 30, see the top of section 6.
 
 Not verifiable from here: any dashboard value (Gemini, Resend, Cloudflare plan limits),
 whether the nightly self-test passed last night, real delivery to spam vs inbox, how

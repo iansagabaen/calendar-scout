@@ -65,6 +65,15 @@ describe('probeModel — classification (mocked fetch)', () => {
 		expect((await probeModel('k', MAIN, 'main')).status).toBe('unparseable');
 	});
 
+	it("handles Google's real retirement wording (captured live 2026-12-01 via /admin/extract)", async () => {
+		const real =
+			'{"error":{"code":404,"message":"This model models/gemini-2.5-flash-lite is no longer available to new users. Please update your code to use models/gemini-3.5-flash-lite for the latest features.","status":"NOT_FOUND"}}';
+		mockFetch(() => new Response(real, { status: 404 }));
+		const r = await probeModel('k', 'gemini-2.5-flash-lite', 'backup');
+		expect(r.status).toBe('retired');
+		expect(r.suggestedReplacement).toBe('gemini-3.5-flash-lite');
+	});
+
 	it('findSuggestedReplacement ignores the probed model itself', () => {
 		expect(findSuggestedReplacement(`models/${BACKUP} is not found`, BACKUP)).toBeNull();
 		expect(findSuggestedReplacement('use gemini-4.0-flash instead', BACKUP)).toBe('gemini-4.0-flash');
