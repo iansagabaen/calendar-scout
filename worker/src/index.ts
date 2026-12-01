@@ -14,13 +14,24 @@ import type { MediaPart, ScoutEvent } from './types';
 import { isAlreadyProcessed, markProcessed, getWelcomedList, addWelcomedUser, trackUsage } from './storage';
 import { looksLikeEvent, callGeminiVisionAI } from './gemini';
 import { formatDateCleanly, resolveEventTimes } from './calendar-utils';
-import { buildReportEmail, buildFallbackEmail, buildErrorAlertEmail, buildCircuitBreakerAlertEmail, buildGmailPermissionDiagnosticEmail } from './email-templates';
-import { sendEmail, sendEmailBypassingBreaker, CircuitBreakerTrippedError } from './email-sender';
+import {
+	buildReportEmail,
+	buildFallbackEmail,
+	buildErrorAlertEmail,
+	buildCircuitBreakerAlertEmail,
+	buildSenderThrottledAlertEmail,
+	buildGmailPermissionDiagnosticEmail,
+	type FallbackKind,
+} from './email-templates';
+import { sendEmail, CircuitBreakerTrippedError } from './email-sender';
 import { logExecution } from './debug-log';
 import { capture, hashSenderEmail, isTestSender } from './analytics';
-import { isPaused, setPaused } from './circuit-breaker';
+import { isPaused, isRecipientThrottled, isRecipientScoped } from './circuit-breaker';
+import { sendAlert, preBodyFromHtml, errorAlertKey } from './alerts';
+import { detectAutomatedMessage } from './loop-guard';
 import { handleAdminRequest } from './admin';
 import { runNightlyRegressionTest } from './regression-test';
+import { runNightlyModelHealthCheck } from './model-health';
 
 // Alert thresholds, ported from Code.js processSingleEmail().
 const SLOW_THRESHOLD_MS = 90_000; // 90 seconds
@@ -75,7 +86,16 @@ export default {
 	// trigger; see regression-test.ts for why). Runs the nightly parsing
 	// regression test against two fixed saved samples.
 	async scheduled(controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
+		// Two independent nightly checks: the end-to-end parsing regression test (whole
+		// fallback chain) and, since 2026-11-30, a per-model availability probe that
+		// warns when Google retires the main OR backup model (model-health.ts).
 		ctx.waitUntil(runNightlyRegressionTest(env));
+		ctx.waitUntil(
+			runNightlyModelHealthCheck(env).then(
+				() => undefined,
+				(e) => console.log('nightly model health check crashed: ' + String(e))
+			)
+		);
 	},
 } satisfies ExportedHandler<Env>;
 
@@ -91,6 +111,22 @@ async function processEmail(message: ForwardableEmailMessage, env: Env, messageI
 	// repeat-vs-new funnels still work without storing the address itself.
 	const isTestSenderFlag = isTestSender(senderEmail, env.TEST_SENDER_EMAILS || env.MY_EMAIL);
 	const senderHash = await hashSenderEmail(senderEmail, env.SENDER_HASH_SALT);
+
+	// Primary reply-loop guard (2026-11-30): never answer an automated message
+	// (auto-replies, bounces, bulk/list mail, Scout's own address). See loop-guard.ts.
+	const automatedReason = detectAutomatedMessage(message.headers, message.from, env.FROM_EMAIL);
+	if (automatedReason) {
+		console.log(JSON.stringify({ type: 'auto_reply_skipped', reason: automatedReason, senderHash }));
+		await capture(env.POSTHOG_API_KEY, senderHash, 'calendar_scout_auto_reply_skipped', { reason: automatedReason, is_test_sender: isTestSenderFlag });
+		return;
+	}
+
+	// A sender in a per-address cooldown gets no reply anyway, so don't spend an AI
+	// call on them. Only THIS address is affected; everyone else carries on.
+	if (await isRecipientThrottled(env.CALENDAR_SCOUT_KV, senderEmail)) {
+		console.log(JSON.stringify({ type: 'sender_throttled_skip', senderHash, is_test_sender: isTestSenderFlag }));
+		return;
+	}
 
 	await capture(env.POSTHOG_API_KEY, senderHash, 'calendar_scout_email_received', { messageId, is_test_sender: isTestSenderFlag });
 
@@ -200,7 +236,11 @@ async function processEmail(message: ForwardableEmailMessage, env: Env, messageI
 				is_test_sender: isTestSenderFlag,
 			});
 			await sendErrorAlert(env, senderEmail, 'ERROR', aiResponse.error, processingTime);
-			await sendFallbackGuarded(env, senderEmail, aiResponse.summary, isFirstTime, emailSubject);
+			// 'ai_error' = honest "I had trouble reading that one" wording, never "no
+			// events found". First-time senders are deliberately NOT added to the
+			// welcomed list here (only the success path above does that), so their
+			// first successful report still carries the real welcome.
+			await sendFallbackGuarded(env, senderEmail, aiResponse.summary, isFirstTime, emailSubject, 'ai_error');
 		} else {
 			const processingTime = Date.now() - startTime;
 			logExecution(senderEmail, 'NO_EVENTS', 0, aiResponse.summary || 'No events found', processingTime);
@@ -228,24 +268,51 @@ async function processEmail(message: ForwardableEmailMessage, env: Env, messageI
 }
 
 /**
- * Wraps a circuit-breaker-guarded send: on a trip, fires the trip-alert email (which
- * itself bypasses the breaker) and swallows the error so callers in the "no events
- * found" / pre-filter paths don't need their own try/catch.
+ * Reacts to a blocked user-facing send. Per-address blocks affect only that address:
+ * log + analytics (hashed, no address) + one coalesced alert to Ian. A global-cap trip
+ * gets a clear, critical alert saying whether Scout resumes on its own. Alerts go
+ * through alerts.ts (own budget), never through the user-facing breaker.
  */
 async function handleBreakerTrip(env: Env, e: CircuitBreakerTrippedError): Promise<void> {
-	console.log('Circuit breaker tripped: ' + e.message);
-	const pausedAt = new Date().toISOString();
-	const { subject, html } = buildCircuitBreakerAlertEmail(e.reasonText, pausedAt);
-	try {
-		await sendEmailBypassingBreaker(env.RESEND_API_KEY, env.FROM_EMAIL, { to: env.MY_EMAIL, subject, html });
-	} catch (alertErr) {
-		console.log('Failed to send circuit breaker trip alert: ' + String(alertErr));
+	const reason = e.reason;
+	const at = new Date().toISOString();
+
+	if (reason && isRecipientScoped(reason)) {
+		const recipient = 'recipient' in reason ? reason.recipient : '';
+		const recipientHash = await hashSenderEmail(recipient, env.SENDER_HASH_SALT);
+		const isTest = isTestSender(recipient, env.TEST_SENDER_EMAILS || env.MY_EMAIL);
+		console.log(JSON.stringify({ type: 'sender_throttled', kind: reason.kind, senderHash: recipientHash, is_test_sender: isTest }));
+		if (reason.kind === 'RECIPIENT_THROTTLED') return; // already alerted when it tripped
+		await capture(env.POSTHOG_API_KEY, recipientHash, 'calendar_scout_sender_throttled', {
+			kind: reason.kind,
+			count: 'count' in reason ? reason.count : undefined,
+			is_test_sender: isTest,
+		});
+		const { subject, html } = buildSenderThrottledAlertEmail(e.reasonText, at);
+		await sendAlert(env, 'sender_throttled', { subject, body: preBodyFromHtml(html) });
+		return;
 	}
+
+	console.log('Circuit breaker tripped: ' + e.message);
+	const escalated = reason?.kind === 'GLOBAL_RATE' && reason.escalated;
+	await capture(env.POSTHOG_API_KEY, 'calendar-scout-system', 'calendar_scout_global_cap_tripped', {
+		count: reason?.kind === 'GLOBAL_RATE' ? reason.count : undefined,
+		escalated,
+	});
+	const { subject, html } = buildCircuitBreakerAlertEmail(e.reasonText, at, escalated);
+	await sendAlert(env, escalated ? 'global_cap_escalated' : 'global_cap', { subject, body: preBodyFromHtml(html) }, { critical: true });
 }
 
-async function sendFallbackGuarded(env: Env, recipient: string, summary: string, isFirstTime: boolean, originalSubject?: string): Promise<void> {
+async function sendFallbackGuarded(
+	env: Env,
+	recipient: string,
+	summary: string,
+	isFirstTime: boolean,
+	originalSubject?: string,
+	kind: FallbackKind = 'no_events'
+): Promise<void> {
 	try {
-		await sendFallback(env, recipient, summary, isFirstTime, originalSubject);
+		await sendFallback(env, recipient, summary, isFirstTime, originalSubject, kind);
 	} catch (e: any) {
 		if (e instanceof CircuitBreakerTrippedError) {
 			await handleBreakerTrip(env, e);
@@ -294,8 +361,15 @@ async function sendReport(
 	}
 }
 
-async function sendFallback(env: Env, recipient: string, summary: string, isFirstTime: boolean, originalSubject?: string): Promise<void> {
-	const { subject, html } = buildFallbackEmail(summary, isFirstTime, originalSubject);
+async function sendFallback(
+	env: Env,
+	recipient: string,
+	summary: string,
+	isFirstTime: boolean,
+	originalSubject: string | undefined,
+	kind: FallbackKind
+): Promise<void> {
+	const { subject, html } = buildFallbackEmail(summary, isFirstTime, originalSubject, kind);
 	await sendEmail(env.CALENDAR_SCOUT_KV, env.RESEND_API_KEY, env.FROM_EMAIL, { to: recipient, subject, html, fromName: env.DISPLAY_NAME });
 }
 
@@ -305,19 +379,16 @@ async function sendGmailDiagnostic(env: Env, recipient: string, originalSubject:
 }
 
 
+/**
+ * Error/slow alert to Ian. Since 2026-11-30 this goes through the alert budget
+ * (alerts.ts): it can no longer count toward, or trip, the user-facing breaker, and
+ * repeats of the same kind are coalesced (the next one carries a held-back count).
+ */
 async function sendErrorAlert(env: Env, senderEmail: string, status: 'ERROR' | 'SLOW', errorMsg: string, processingTimeMs: number): Promise<void> {
-	try {
-		// Replaces the Google Sheet link with the Cloudflare dashboard's Worker Logs view.
-		const debugDashboardLink = `https://dash.cloudflare.com/?to=/:account/workers/services/view/calendar-scout-worker/production/observability/logs`;
-		const { subject, html } = buildErrorAlertEmail(status, senderEmail, errorMsg, processingTimeMs, debugDashboardLink);
-		await sendEmail(env.CALENDAR_SCOUT_KV, env.RESEND_API_KEY, env.FROM_EMAIL, { to: env.MY_EMAIL, subject, html });
-	} catch (e) {
-		if (e instanceof CircuitBreakerTrippedError) {
-			await handleBreakerTrip(env, e);
-			return;
-		}
-		console.log('Alert email failed: ' + String(e));
-	}
+	// Replaces the Google Sheet link with the Cloudflare dashboard's Worker Logs view.
+	const debugDashboardLink = `https://dash.cloudflare.com/?to=/:account/workers/services/view/calendar-scout-worker/production/observability/logs`;
+	const { subject, html } = buildErrorAlertEmail(status, senderEmail, errorMsg, processingTimeMs, debugDashboardLink);
+	await sendAlert(env, errorAlertKey(status, errorMsg), { subject, body: preBodyFromHtml(html) });
 }
 
 async function streamToArrayBuffer(stream: ReadableStream<Uint8Array>, size: number): Promise<ArrayBuffer> {

@@ -2,6 +2,7 @@ import { env, createExecutionContext, waitOnExecutionContext } from 'cloudflare:
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import worker from '../src/index';
 import { checkCalendarUrlWellFormed } from '../src/regression-test';
+import { MODELS } from '../src/gemini';
 
 // --- Test helpers -----------------------------------------------------------
 
@@ -68,10 +69,12 @@ describe('scheduled() — nightly regression test', () => {
 
 	it('runs every fixed sample (two text-only and one image/PDF-only) through the real Gemini pipeline', async () => {
 		const geminiCalls: any[] = [];
+		const geminiUrls: string[] = [];
 		global.fetch = vi.fn(async (url: any, init?: any) => {
 			const urlStr = String(url);
 			if (urlStr.includes('generativelanguage.googleapis.com')) {
 				geminiCalls.push(init);
+				geminiUrls.push(urlStr);
 				// 3 events satisfies both text samples' minExpectedEvents (TEXT_SAMPLE:
 				// 3, QUOTE_DENSE_ANNOUNCEMENT_SAMPLE: 2) so neither case's new
 				// retry-once-on-failure logic fires here — this test only cares about
@@ -92,9 +95,19 @@ describe('scheduled() — nightly regression test', () => {
 		await worker.scheduled!({} as any, env, ctx);
 		await waitOnExecutionContext(ctx);
 
-		expect(geminiCalls.length).toBe(3);
-		const mediaCalls = geminiCalls.filter(requestHasMedia);
-		const textCalls = geminiCalls.filter((c) => !requestHasMedia(c));
+		// scheduled() also runs the 2026-11-30 model-health check: one tiny probe per
+		// model (prompt starts "Health check") plus one saved sample on the BACKUP
+		// model alone. With every call succeeding, the regression cases only ever hit
+		// the main model, so the two are easy to tell apart.
+		const isProbe = (i: number) => String(geminiCalls[i].body).includes('Health check');
+		const probeCount = geminiCalls.filter((_, i) => isProbe(i)).length;
+		expect(probeCount).toBe(MODELS.length);
+		const backupSampleCalls = geminiCalls.filter((_, i) => !isProbe(i) && geminiUrls[i].includes(MODELS[1] + ':'));
+		expect(backupSampleCalls.length).toBe(1);
+		const regressionCalls = geminiCalls.filter((_, i) => !isProbe(i) && geminiUrls[i].includes(MODELS[0] + ':'));
+		expect(regressionCalls.length).toBe(3);
+		const mediaCalls = regressionCalls.filter(requestHasMedia);
+		const textCalls = regressionCalls.filter((c) => !requestHasMedia(c));
 		expect(mediaCalls.length).toBe(1); // the image/PDF-only sample
 		expect(textCalls.length).toBe(2); // the two text-only samples
 	});

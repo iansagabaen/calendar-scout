@@ -23,7 +23,12 @@ export type ScoutAnalyticsEvent =
 	| 'calendar_scout_ftux_welcome_sent'
 	| 'calendar_scout_survey_triggered'
 	| 'calendar_scout_nightly_regression_passed'
-	| 'calendar_scout_nightly_regression_failed';
+	| 'calendar_scout_nightly_regression_failed'
+	// 2026-11-30 safety fixes (research/2026-11-30-pre-launch-safety-fixes.md).
+	// distinct_id is always the salted sender hash, never an address.
+	| 'calendar_scout_auto_reply_skipped'
+	| 'calendar_scout_sender_throttled'
+	| 'calendar_scout_global_cap_tripped';
 
 interface CaptureProps {
 	[key: string]: string | number | boolean | undefined;

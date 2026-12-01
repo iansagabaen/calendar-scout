@@ -12,9 +12,9 @@
 //
 // On success: a normal structured log line via logExecution (debug-log.ts) —
 // no email, that would just be nightly noise.
-// On failure: the SAME alert-email mechanism used for live production errors
-// (sendEmailBypassingBreaker + a dedicated template), clearly labeled as an
-// internal self-test so Ian never confuses it with a real user's email breaking.
+// On failure: an alert email through the shared alert budget (alerts.ts, since
+// 2026-11-30) with a dedicated template, clearly labeled as an internal self-test
+// so Ian never confuses it with a real user's email breaking.
 
 // Env is declared globally (see types.ts / worker-configuration.d.ts) — no import needed.
 import { callGeminiVisionAI } from './gemini';
@@ -23,7 +23,7 @@ import type { ScoutEvent } from './types';
 import { logExecution } from './debug-log';
 import { capture } from './analytics';
 import { buildRegressionTestAlertEmail } from './email-templates';
-import { sendEmailBypassingBreaker } from './email-sender';
+import { sendAlert, preBodyFromHtml } from './alerts';
 import { REGRESSION_CASES, type RegressionCase } from './regression-samples';
 
 // Synthetic "sender" identity used purely to label log lines / analytics events
@@ -216,11 +216,9 @@ export async function runNightlyRegressionTest(env: Env): Promise<void> {
 			failures.map((f) => ({ label: f.label, reason: f.reason })),
 			debugDashboardLink
 		);
-		// Bypasses the circuit breaker deliberately, same reasoning as the breaker's
-		// own trip-alert email: this is a single, low-volume, always-important
-		// notification, and gating it behind the same breaker it might need to
-		// report around would risk silently swallowing it.
-		await sendEmailBypassingBreaker(env.RESEND_API_KEY, env.FROM_EMAIL, { to: env.MY_EMAIL, subject, html });
+		// Goes through the alert budget (alerts.ts), never the user-facing breaker:
+		// it can't eat into user replies, and can't be blocked by them either.
+		await sendAlert(env, 'nightly_regression', { subject, body: preBodyFromHtml(html) });
 	} catch (e) {
 		console.log('Failed to send nightly regression test failure alert: ' + String(e));
 	}

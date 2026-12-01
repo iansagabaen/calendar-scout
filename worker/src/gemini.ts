@@ -144,7 +144,7 @@ Content: ${text}`;
 	return {
 		events: [],
 		summary:
-			"I couldn't read that email this time — my text-extraction step didn't return a usable result. This is usually temporary: try forwarding it again in a few minutes, and if it keeps happening, paste the key dates into a plain email.",
+			"I couldn't read that one just now, so I wasn't able to pull out your dates this time. Nothing went wrong on your side. This is usually temporary: please try forwarding it again in a little while, and if it keeps happening, paste the key dates into a plain email.",
 		error: 'all Gemini models failed: ' + detail,
 		failures,
 	};

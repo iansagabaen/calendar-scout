@@ -1,7 +1,19 @@
 import { env, createExecutionContext, waitOnExecutionContext } from 'cloudflare:test';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import worker from '../src/index';
-import { checkAndRecordSend, isPaused, setPaused, SAME_RECIPIENT_THRESHOLD, GLOBAL_THRESHOLD } from '../src/circuit-breaker';
+import {
+	checkAndRecordSend,
+	isPaused,
+	setPaused,
+	isRecipientThrottled,
+	SAME_RECIPIENT_THRESHOLD,
+	SAME_RECIPIENT_WINDOW_MS,
+	RECIPIENT_DAILY_THRESHOLD,
+	GLOBAL_THRESHOLD,
+	GLOBAL_WINDOW_MS,
+	GLOBAL_PAUSE_SECONDS,
+	THROTTLE_COOLDOWN_SECONDS,
+} from '../src/circuit-breaker';
 
 // --- Test helpers -----------------------------------------------------------
 
@@ -35,11 +47,10 @@ function buildForwardableEmailMessage(opts: { from: string; to?: string; subject
 }
 
 async function clearBreakerState() {
-	// Best-effort reset of the keys this module touches, since KV state can persist
-	// across tests within the same isolated storage instance.
-	await env.CALENDAR_SCOUT_KV.delete('SYSTEM_PAUSED');
-	await env.CALENDAR_SCOUT_KV.delete('RATE_LIMIT_GLOBAL_SENDS');
-	const list = await env.CALENDAR_SCOUT_KV.list({ prefix: 'RATE_LIMIT_RECIPIENT:' });
+	// Best-effort reset of every key (breaker logs, throttles, auto-pause, alert
+	// state, welcomed list), since KV state can persist across tests within the same
+	// isolated storage instance.
+	const list = await env.CALENDAR_SCOUT_KV.list();
 	for (const key of list.keys) {
 		await env.CALENDAR_SCOUT_KV.delete(key.name);
 	}
@@ -83,12 +94,12 @@ describe('circuit breaker — unit', () => {
 		expect(await isPaused(env.CALENDAR_SCOUT_KV)).toBe(false);
 	});
 
-	it('trips the same-recipient limit and auto-pauses when the threshold is exceeded', async () => {
+	it('throttles ONLY that address (no system pause) when the per-address threshold is exceeded', async () => {
 		for (let i = 0; i < SAME_RECIPIENT_THRESHOLD; i++) {
 			const result = await checkAndRecordSend(env.CALENDAR_SCOUT_KV, 'jane@example.com');
 			expect(result.blocked).toBe(false);
 		}
-		// One more within the window should trip it.
+		// One more within the window should throttle jane — and only jane.
 		const tripped = await checkAndRecordSend(env.CALENDAR_SCOUT_KV, 'jane@example.com');
 		expect(tripped.blocked).toBe(true);
 		expect(tripped.reason?.kind).toBe('SAME_RECIPIENT');
@@ -96,8 +107,47 @@ describe('circuit breaker — unit', () => {
 			expect(tripped.reason.recipient).toBe('jane@example.com');
 			expect(tripped.reason.count).toBe(SAME_RECIPIENT_THRESHOLD + 1);
 		}
-		expect(await isPaused(env.CALENDAR_SCOUT_KV)).toBe(true);
+		expect(await isPaused(env.CALENDAR_SCOUT_KV)).toBe(false);
+		expect(await isRecipientThrottled(env.CALENDAR_SCOUT_KV, 'Jane@Example.com')).toBe(true);
+
+		// Still throttled on the next attempt (cooldown, not just the rolling window).
+		const again = await checkAndRecordSend(env.CALENDAR_SCOUT_KV, 'jane@example.com');
+		expect(again.reason?.kind).toBe('RECIPIENT_THROTTLED');
+
+		// Someone else is completely unaffected.
+		const other = await checkAndRecordSend(env.CALENDAR_SCOUT_KV, 'bob@example.com');
+		expect(other.blocked).toBe(false);
+
+		// The throttle lifts by itself: its KV key carries a ~1 hour expiry.
+		const keys = await env.CALENDAR_SCOUT_KV.list({ prefix: 'THROTTLED_RECIPIENT:' });
+		expect(keys.keys).toHaveLength(1);
+		const expiresInS = (keys.keys[0].expiration ?? 0) - Date.now() / 1000;
+		expect(expiresInS).toBeGreaterThan(THROTTLE_COOLDOWN_SECONDS - 60);
+		expect(expiresInS).toBeLessThanOrEqual(THROTTLE_COOLDOWN_SECONDS + 1);
 	});
+
+	it('a send outside the 10-minute window does not count toward the short limit', async () => {
+		const t0 = Date.now();
+		for (let i = 0; i < SAME_RECIPIENT_THRESHOLD; i++) {
+			expect((await checkAndRecordSend(env.CALENDAR_SCOUT_KV, 'slow@example.com', t0)).blocked).toBe(false);
+		}
+		const later = await checkAndRecordSend(env.CALENDAR_SCOUT_KV, 'slow@example.com', t0 + SAME_RECIPIENT_WINDOW_MS + 1000);
+		expect(later.blocked).toBe(false);
+	});
+
+	it('catches a SLOW loop with the 24-hour per-address limit', async () => {
+		const t0 = Date.now() - 23 * 60 * 60 * 1000;
+		// One reply every 5 minutes never fills the 10-minute window...
+		for (let i = 0; i < RECIPIENT_DAILY_THRESHOLD; i++) {
+			const r = await checkAndRecordSend(env.CALENDAR_SCOUT_KV, 'slowloop@example.com', t0 + i * 5 * 60 * 1000);
+			expect(r.blocked).toBe(false);
+		}
+		// ...but the daily limit stops it.
+		const tripped = await checkAndRecordSend(env.CALENDAR_SCOUT_KV, 'slowloop@example.com', t0 + RECIPIENT_DAILY_THRESHOLD * 5 * 60 * 1000);
+		expect(tripped.blocked).toBe(true);
+		expect(tripped.reason?.kind).toBe('RECIPIENT_DAILY');
+		expect(await isPaused(env.CALENDAR_SCOUT_KV)).toBe(false);
+	}, 20_000);
 
 	it('does not trip the same-recipient limit for different recipients', async () => {
 		for (let i = 0; i < SAME_RECIPIENT_THRESHOLD + 2; i++) {
@@ -107,21 +157,45 @@ describe('circuit breaker — unit', () => {
 		expect(await isPaused(env.CALENDAR_SCOUT_KV)).toBe(false);
 	});
 
-	it('trips the global cap and auto-pauses when total sends exceed the threshold', async () => {
+	it('global cap: trips, auto-pauses for one hour, auto-resets, and escalates to a manual pause on a second trip within 24h', async () => {
+		const t0 = Date.now();
 		for (let i = 0; i < GLOBAL_THRESHOLD; i++) {
-			// Spread across distinct recipients so only the global cap is exercised,
-			// not the same-recipient one.
-			const result = await checkAndRecordSend(env.CALENDAR_SCOUT_KV, `person-${i}@example.com`);
+			// Distinct recipients so only the global cap is exercised.
+			const result = await checkAndRecordSend(env.CALENDAR_SCOUT_KV, `person-${i}@example.com`, t0);
 			expect(result.blocked).toBe(false);
 		}
-		const tripped = await checkAndRecordSend(env.CALENDAR_SCOUT_KV, 'person-overflow@example.com');
+		const tripped = await checkAndRecordSend(env.CALENDAR_SCOUT_KV, 'person-overflow@example.com', t0);
 		expect(tripped.blocked).toBe(true);
 		expect(tripped.reason?.kind).toBe('GLOBAL_RATE');
 		if (tripped.reason?.kind === 'GLOBAL_RATE') {
 			expect(tripped.reason.count).toBe(GLOBAL_THRESHOLD + 1);
+			expect(tripped.reason.escalated).toBe(false);
+			expect(tripped.reason.resumesAt).toBeTruthy();
 		}
 		expect(await isPaused(env.CALENDAR_SCOUT_KV)).toBe(true);
-	}, 20_000);
+		// Manual flag NOT set: this pause lifts by itself (KV expiry ~1 hour).
+		expect(await env.CALENDAR_SCOUT_KV.get('SYSTEM_PAUSED')).toBeNull();
+		const auto = await env.CALENDAR_SCOUT_KV.list({ prefix: 'AUTO_PAUSED_UNTIL' });
+		expect(auto.keys).toHaveLength(1);
+		const expiresInS = (auto.keys[0].expiration ?? 0) - Date.now() / 1000;
+		expect(expiresInS).toBeGreaterThan(GLOBAL_PAUSE_SECONDS - 60);
+
+		// Simulate the timer: the KV key expires, and an hour later the rolling log
+		// is empty again, so sends flow with a fresh budget.
+		await env.CALENDAR_SCOUT_KV.delete('AUTO_PAUSED_UNTIL');
+		expect(await isPaused(env.CALENDAR_SCOUT_KV)).toBe(false);
+		const t1 = t0 + GLOBAL_WINDOW_MS + 60_000;
+		expect((await checkAndRecordSend(env.CALENDAR_SCOUT_KV, 'after-reset@example.com', t1)).blocked).toBe(false);
+
+		// A second trip within 24 hours escalates to the manual pause.
+		for (let i = 1; i < GLOBAL_THRESHOLD; i++) {
+			await checkAndRecordSend(env.CALENDAR_SCOUT_KV, `second-wave-${i}@example.com`, t1);
+		}
+		const second = await checkAndRecordSend(env.CALENDAR_SCOUT_KV, 'second-overflow@example.com', t1);
+		expect(second.blocked).toBe(true);
+		if (second.reason?.kind === 'GLOBAL_RATE') expect(second.reason.escalated).toBe(true);
+		expect(await env.CALENDAR_SCOUT_KV.get('SYSTEM_PAUSED')).toBe('true');
+	}, 30_000);
 
 	it('setPaused(true)/setPaused(false) round-trip via isPaused', async () => {
 		expect(await isPaused(env.CALENDAR_SCOUT_KV)).toBe(false);
@@ -170,17 +244,14 @@ describe('circuit breaker — email() handler integration', () => {
 		expect(global.fetch).not.toHaveBeenCalled();
 	});
 
-	it('auto-pauses after repeated sends to the same recipient trigger the same-recipient breaker, and sends a trip alert', async () => {
+	it('a no-header ping-pong with one address throttles only that address and alerts Ian once', async () => {
 		const sendCalls: any[] = [];
 		mockFetchForNoEvents(sendCalls);
 
-		// Send SAME_RECIPIENT_THRESHOLD + 1 separate "no events" emails to the same
-		// sender in a row — each email() invocation results in one fallback send to
-		// that sender. The (threshold+1)th should trip the breaker instead of sending.
-		for (let i = 0; i <= SAME_RECIPIENT_THRESHOLD; i++) {
+		for (let i = 0; i < SAME_RECIPIENT_THRESHOLD + 4; i++) {
 			const message = buildForwardableEmailMessage({
 				from: 'loop-target@example.com',
-				subject: `Reminder ${i}`,
+				subject: `Re: Calendar Scout ${i}`,
 				body: 'Meeting Monday at 3pm, no agenda otherwise.',
 			});
 			const ctx = createExecutionContext();
@@ -188,17 +259,22 @@ describe('circuit breaker — email() handler integration', () => {
 			await waitOnExecutionContext(ctx);
 		}
 
-		// Exactly SAME_RECIPIENT_THRESHOLD fallback emails should have reached the
-		// intended recipient before the breaker tripped.
 		const toLoopTarget = sendCalls.filter((c) => c.to?.[0] === 'loop-target@example.com');
 		expect(toLoopTarget.length).toBe(SAME_RECIPIENT_THRESHOLD);
 
-		// A trip alert should have gone to Ian's address instead of the (blocked) send.
-		const alertCalls = sendCalls.filter((c) => c.to?.[0] === env.MY_EMAIL && c.subject.includes('auto-paused'));
-		expect(alertCalls.length).toBe(1);
-		expect(alertCalls[0].html).toContain('loop-target@example.com');
+		const throttleAlerts = sendCalls.filter((c) => c.to?.[0] === env.MY_EMAIL && c.subject.includes('throttled'));
+		expect(throttleAlerts.length).toBe(1);
+		expect(throttleAlerts[0].html).toContain('loop-target@example.com');
 
-		expect(await isPaused(env.CALENDAR_SCOUT_KV)).toBe(true);
+		// The system as a whole is NOT paused...
+		expect(await isPaused(env.CALENDAR_SCOUT_KV)).toBe(false);
+
+		// ...so a different person still gets a reply.
+		const other = buildForwardableEmailMessage({ from: 'friend@example.com', subject: 'Fwd: Newsletter', body: 'Meeting Monday at 3pm.' });
+		const ctx = createExecutionContext();
+		await worker.email(other, env, ctx);
+		await waitOnExecutionContext(ctx);
+		expect(sendCalls.filter((c) => c.to?.[0] === 'friend@example.com').length).toBe(1);
 	});
 });
 
@@ -292,7 +368,7 @@ describe('admin pause/resume endpoints', () => {
 
 		expect(res.status).toBe(200);
 		const body = await res.json();
-		expect(body).toEqual({ paused: false });
+		expect(body).toMatchObject({ paused: false, throttlesCleared: 0 });
 		expect(await isPaused(env.CALENDAR_SCOUT_KV)).toBe(false);
 	});
 

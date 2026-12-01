@@ -203,9 +203,49 @@ export function buildReportEmail(
 	};
 }
 
-export function buildFallbackEmail(summary: string, isFirstTime: boolean, originalSubject?: string): { subject: string; html: string } {
+/**
+ * Why a fallback (non-report) reply is being sent:
+ *   - 'no_events': the email was read fine and genuinely had no events (or the
+ *     pre-filter found no date/event words). "No events found" wording is right here.
+ *   - 'ai_error': every AI model failed, so Scout never actually read the email.
+ *     Must NOT say "no events found" — that's untrue and, for a first-time sender,
+ *     a bad first impression (fixed 2026-11-30, pre-launch-safety-fixes.md).
+ */
+export type FallbackKind = 'no_events' | 'ai_error';
+
+/** First-time sender + AI outage. Kept short, honest and in Scout's voice. */
+export const FIRST_TIME_AI_ERROR_HTML = `
+      <h2 style="font-size: 20px; color: #2E4A2E; margin-bottom: 16px;">Thanks for trying Calendar Scout!</h2>
+
+      <p style="font-size: 15px; color: #333; margin-bottom: 16px;">
+        I had trouble reading that one just now, so I couldn't pull out your dates this time. Nothing went wrong on your side.
+      </p>
+
+      <p style="font-size: 15px; color: #333; margin-bottom: 16px;">
+        Please try forwarding it again in a little while. When it goes through, I'll send back the dates and times I find, each with a one-click add-to-calendar button.
+      </p>
+    `;
+
+export function buildFallbackEmail(
+	summary: string,
+	isFirstTime: boolean,
+	originalSubject?: string,
+	kind: FallbackKind = 'no_events'
+): { subject: string; html: string } {
 	// Strip email prefixes (Fwd:, Re:, etc.)
 	const cleanSubject = originalSubject ? originalSubject.replace(/^(Fwd:|Re:|FW:|RE:)\s*/i, '').trim().replace(/^(Fwd:|Re:|FW:|RE:)\s*/i, '').trim() : '';
+
+	if (kind === 'ai_error') {
+		// Never "No events found" on this path, for anyone. Repeat senders get the
+		// honest retry message (gemini.ts's error summary); first-timers get a short
+		// welcome-flavoured version of the same, WITHOUT the "I didn't find any events"
+		// FTUX box. The caller also does not mark them welcomed, so their first
+		// successful report still carries the real welcome.
+		return {
+			subject: cleanSubject ? `Calendar Scout: Couldn't read "${cleanSubject}" just now` : "Calendar Scout: Couldn't read that email just now",
+			html: wrapEmail(isFirstTime ? FIRST_TIME_AI_ERROR_HTML : `<p>${summary}</p>`),
+		};
+	}
 
 	let bodyContent = '';
 	const responseSubject = cleanSubject
@@ -331,26 +371,62 @@ export function buildAutoReceiptEmail(): { subject: string; html: string } {
 	};
 }
 
-export function buildCircuitBreakerAlertEmail(reasonText: string, pausedAt: string): { subject: string; html: string } {
-	const subject = `🛑 Calendar Scout: auto-paused (circuit breaker tripped)`;
+/**
+ * Global last-resort cap tripped (see circuit-breaker.ts). Says plainly whether Scout
+ * will resume on its own or needs a manual resume.
+ */
+export function buildCircuitBreakerAlertEmail(reasonText: string, pausedAt: string, escalated = false): { subject: string; html: string } {
+	const subject = escalated
+		? `🛑 Calendar Scout: PAUSED until you resume it (global send cap tripped twice)`
+		: `🛑 Calendar Scout: auto-paused for 1 hour (global send cap tripped)`;
 	const body = `
-Calendar Scout has automatically PAUSED itself. No emails will be sent (and no
-inbound mail will be processed) until it's manually resumed.
+Calendar Scout hit its global last-resort send cap. While paused, no replies go out
+and inbound mail is skipped (senders get nothing back).
 
-🛑 Why: ${reasonText}
+🛑 What happened: ${reasonText}
 📅 Time: ${pausedAt}
-
-This is a safety mechanism added after the runaway reply-loop incident on the old
-Apps Script version (near-identical emails sent once a minute for 25+ minutes before
-being caught manually). It exists specifically so a runaway pattern like that gets
-caught automatically instead of relying on someone noticing their inbox.
+${
+	escalated
+		? `
+This is the second trip in 24 hours, so Scout will NOT resume on its own.
+`
+		: `
+Scout resumes by itself in 1 hour. A second trip within 24 hours will keep it paused
+until you resume it.
+`
+}
+This cap exists for the runaway reply-loop kind of failure (July 2026: near-identical
+emails once a minute for 25+ minutes). Per-address limits and auto-reply detection
+normally stop a loop long before this, so a trip here means either a real traffic
+spike or something new.
 
 What to do:
-1. Check the Cloudflare Workers Logs for the pattern that tripped this (search for
-   "scout_execution" or look at recent Resend sends).
-2. Confirm it's actually a runaway/loop and not a legitimate traffic spike.
-3. If safe, resume processing with:
+1. Check the Cloudflare Workers Logs for the pattern (search "scout_execution",
+   "sender_throttled", or recent Resend sends).
+2. If it's a real spike (not a loop), resume now with:
    POST /admin/resume  (with the shared admin secret)
+
+Your Calendar Scout (circuit breaker)
+`;
+	return { subject, html: `<pre style="font-family: monospace; white-space: pre-wrap;">${body}</pre>` };
+}
+
+/** One address was throttled (per-address limit). Everyone else is unaffected. */
+export function buildSenderThrottledAlertEmail(reasonText: string, at: string): { subject: string; html: string } {
+	const subject = `🚦 Calendar Scout: one sender throttled (everyone else unaffected)`;
+	const body = `
+Calendar Scout stopped replying to ONE address for a while. Nobody else is affected.
+
+🚦 What happened: ${reasonText}
+📅 Time: ${at}
+
+Usually this is a reply loop with an auto-responder that didn't mark its mail as
+automatic. Rarely it's a real person forwarding a lot at once.
+
+What to do:
+- Nothing, if it looks like a loop: the throttle lifts by itself after an hour.
+- If it's a real person: POST /admin/resume (with the shared admin secret) clears all
+  per-address throttles right away.
 
 Your Calendar Scout (circuit breaker)
 `;

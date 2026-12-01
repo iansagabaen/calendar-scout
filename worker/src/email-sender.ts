@@ -13,7 +13,7 @@
 // sending domain in the Resend dashboard — both are account-setup steps for Ian,
 // listed in the final report's punch list.
 
-import { checkAndRecordSend, describeTripReason } from './circuit-breaker';
+import { checkAndRecordSend, describeTripReason, type TripReason } from './circuit-breaker';
 
 export interface SendEmailOptions {
 	to: string;
@@ -29,7 +29,10 @@ export interface SendEmailOptions {
  * specifically rather than treating it as a generic send failure.
  */
 export class CircuitBreakerTrippedError extends Error {
-	constructor(public readonly reasonText: string) {
+	constructor(
+		public readonly reasonText: string,
+		public readonly reason?: TripReason
+	) {
 		super(reasonText);
 		this.name = 'CircuitBreakerTrippedError';
 	}
@@ -60,29 +63,29 @@ async function postToResend(resendApiKey: string, fromEmail: string, opts: SendE
 }
 
 /**
- * Normal send path — every outbound email in the product (reports, fallbacks,
- * surveys, error alerts) goes through this, and therefore through the circuit
- * breaker's same-recipient and global rate checks. If a check trips, this throws
- * CircuitBreakerTrippedError instead of sending, and the breaker has already set
- * SYSTEM_PAUSED=true as a side effect (see circuit-breaker.ts).
+ * User-facing send path — every reply to a sender (reports, fallbacks, the Gmail
+ * diagnostic) goes through this, and therefore through the circuit breaker's
+ * per-address and global rate checks. If a check trips, this throws
+ * CircuitBreakerTrippedError (with the structured reason) instead of sending; the
+ * breaker has already throttled that address or auto-paused as a side effect (see
+ * circuit-breaker.ts).
  *
- * The one deliberate exception is the trip-alert notification itself
- * (sendTripAlertEmail below), which bypasses this guard — otherwise a tripped
- * breaker could suppress the very email that tells Ian it tripped.
+ * Alerts to Ian do NOT use this (since 2026-11-30): they go through alerts.ts, which
+ * has its own small budget and coalesces repeats, so a burst of failures can never
+ * eat into, or pause, the user-facing reply budget.
  */
 export async function sendEmail(kv: KVNamespace, resendApiKey: string, fromEmail: string, opts: SendEmailOptions): Promise<void> {
 	const result = await checkAndRecordSend(kv, opts.to);
 	if (result.blocked && result.reason) {
-		throw new CircuitBreakerTrippedError(describeTripReason(result.reason));
+		throw new CircuitBreakerTrippedError(describeTripReason(result.reason), result.reason);
 	}
 	await postToResend(resendApiKey, fromEmail, opts);
 }
 
 /**
- * Sends the "I just paused myself" alert. Deliberately bypasses checkAndRecordSend —
- * this is a single, low-volume, always-important notification to Ian, and gating it
- * behind the same breaker it's reporting on would risk silently swallowing the one
- * email that matters most when something is actually wrong.
+ * Raw send with no user-facing breaker check. Used only for mail to Ian: the alert
+ * module (alerts.ts, which applies its own budget + coalescing) and the manual-pause
+ * confirmation. Never call this for a reply to a sender.
  */
 export async function sendEmailBypassingBreaker(resendApiKey: string, fromEmail: string, opts: SendEmailOptions): Promise<void> {
 	await postToResend(resendApiKey, fromEmail, opts);

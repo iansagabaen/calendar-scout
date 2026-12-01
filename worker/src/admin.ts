@@ -2,10 +2,13 @@
 // circuit-breaker.ts). Exposes endpoints on this Worker's own `fetch` handler:
 //
 //   POST /admin/pause       — sets SYSTEM_PAUSED=true, sends a "manually paused" alert
-//   POST /admin/resume      — clears SYSTEM_PAUSED
+//   POST /admin/resume      — clears SYSTEM_PAUSED, any global auto-pause, and every
+//                             per-address throttle
 //   GET  /admin/smoke-test  — cheap end-to-end plumbing check (see below)
 //   POST /admin/extract     — run the production extraction on posted text and
 //                             return diagnostics only (see below)
+//   GET  /admin/model-health — probe every model in the fallback chain with a tiny
+//                             request; per-model status + latency (stores nothing)
 //
 // Auth: a shared secret (ADMIN_SECRET, set via `wrangler secret put ADMIN_SECRET` —
 // never hardcoded) checked against either an `X-Admin-Secret` header or a `?secret=`
@@ -14,10 +17,11 @@
 // can flip this in 10 seconds from his phone without redeploying," not a general
 // admin panel.
 
-import { setPaused } from './circuit-breaker';
+import { setPaused, clearRecipientThrottles } from './circuit-breaker';
 import { sendEmailBypassingBreaker } from './email-sender';
 import { buildManualPauseAlertEmail } from './email-templates';
 import { callGeminiVisionAI, MODELS } from './gemini';
+import { probeAllModels } from './model-health';
 
 // Fixed tiny plain-text sample for /admin/smoke-test -- exists purely to prove
 // "API key valid, network path works, JSON parsing works" during a launch or
@@ -68,7 +72,29 @@ export async function handleAdminRequest(request: Request, env: Env): Promise<Re
 			return new Response('Unauthorized', { status: 401 });
 		}
 		await setPaused(env.CALENDAR_SCOUT_KV, false);
-		return new Response(JSON.stringify({ paused: false }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+		const throttlesCleared = await clearRecipientThrottles(env.CALENDAR_SCOUT_KV);
+		return new Response(JSON.stringify({ paused: false, throttlesCleared }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+	}
+
+	// On-demand version of the nightly model-health probe (model-health.ts): one tiny
+	// generateContent call per model in the fallback chain, classified as ok /
+	// retired / quota_or_auth / overloaded / timeout / unparseable / error. Stores
+	// nothing, sends nothing. Added 2026-11-30.
+	if (url.pathname === '/admin/model-health' && request.method === 'GET') {
+		if (!checkSecret(request, env)) {
+			return new Response('Unauthorized', { status: 401 });
+		}
+		const start = Date.now();
+		const models = await probeAllModels(env.GEMINI_API_KEY);
+		return new Response(
+			JSON.stringify({
+				ok: models.every((m) => m.status === 'ok'),
+				checkedAt: new Date().toISOString(),
+				tookMs: Date.now() - start,
+				models,
+			}),
+			{ status: 200, headers: { 'Content-Type': 'application/json' } }
+		);
 	}
 
 	if (url.pathname === '/admin/smoke-test' && request.method === 'GET') {
