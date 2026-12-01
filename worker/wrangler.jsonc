@@ -36,6 +36,13 @@
 		"DISPLAY_NAME": "Calendar Scout · report in ~1 min",
 		"DEBUG_FTUX_EMAIL": "iansagabaen@gmail.com",
 		"FROM_EMAIL": "scout@sendtoschedule.com",
+		// Daily outgoing-email cap (src/daily-send-cap.ts, research/2026-12-01-daily-send-cap.md).
+		// Resend Free allows 100 emails per UTC day, counting replies AND alerts.
+		// User replies stop at DAILY_SEND_LIMIT - DAILY_ALERT_RESERVE (90); alerts to Ian
+		// may use the last 10. After upgrading Resend to Pro (no daily limit), raise
+		// DAILY_SEND_LIMIT, or set it to "0" to turn the daily cap off, and redeploy.
+		"DAILY_SEND_LIMIT": "100",
+		"DAILY_ALERT_RESERVE": "10",
 	},
 	// Sender-identity instrumentation (2026-09-14, see
 	// research/2026-09-14-sender-identity-instrumentation.md) — deliberately NOT

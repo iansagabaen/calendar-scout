@@ -28,7 +28,10 @@ export type ScoutAnalyticsEvent =
 	// distinct_id is always the salted sender hash, never an address.
 	| 'calendar_scout_auto_reply_skipped'
 	| 'calendar_scout_sender_throttled'
-	| 'calendar_scout_global_cap_tripped';
+	| 'calendar_scout_global_cap_tripped'
+	// 2026-12-01 daily send cap (research/2026-12-01-daily-send-cap.md). System-level
+	// event: distinct_id is 'calendar-scout-system', no sender identity at all.
+	| 'calendar_scout_daily_send_cap_tripped';
 
 interface CaptureProps {
 	[key: string]: string | number | boolean | undefined;

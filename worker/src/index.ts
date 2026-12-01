@@ -23,7 +23,7 @@ import {
 	buildGmailPermissionDiagnosticEmail,
 	type FallbackKind,
 } from './email-templates';
-import { sendEmail, CircuitBreakerTrippedError } from './email-sender';
+import { sendEmail, CircuitBreakerTrippedError, ResendSendError, type SendEmailOptions } from './email-sender';
 import { logExecution } from './debug-log';
 import { capture, hashSenderEmail, isTestSender } from './analytics';
 import { isPaused, isRecipientThrottled, isRecipientScoped } from './circuit-breaker';
@@ -32,6 +32,21 @@ import { detectAutomatedMessage } from './loop-guard';
 import { handleAdminRequest } from './admin';
 import { runNightlyRegressionTest } from './regression-test';
 import { runNightlyModelHealthCheck } from './model-health';
+import {
+	capConfigFromEnv,
+	isCapEnabled,
+	isReplyCapReached,
+	replyBudget,
+	warningThreshold,
+	claimOncePerDay,
+	getDailySendCount,
+	buildDailyCapReachedAlert,
+	buildDailyCapWarningAlert,
+	DailySendCapError,
+	DAILY_CAP_REJECT_REASON,
+	type DailyCapConfig,
+	type DailyCapTrigger,
+} from './daily-send-cap';
 
 // Alert thresholds, ported from Code.js processSingleEmail().
 const SLOW_THRESHOLD_MS = 90_000; // 90 seconds
@@ -53,6 +68,27 @@ export default {
 		// gets parsed, nothing gets sent, nothing gets marked processed.
 		if (await isPaused(env.CALENDAR_SCOUT_KV)) {
 			console.log('SYSTEM_PAUSED is set — skipping message, not processing.');
+			return;
+		}
+
+		// Daily send cap (2026-12-01, daily-send-cap.ts): once today's reply budget is
+		// used up, no reply could go out anyway (Resend Free allows 100 emails a day).
+		// Rather than drop the message silently, reject it at the SMTP level so the
+		// sender's own mail provider sends them a bounce notice with a friendly reason.
+		// That bounce comes from their provider, not from Resend, so it uses none of
+		// Scout's quota. Nothing is parsed and Gemini is never called. Automated mail
+		// (auto-replies, bounces, lists) is dropped quietly instead, so a reject can
+		// never feed a bounce loop.
+		const dailyCap = capConfigFromEnv(env);
+		if (await isReplyCapReached(env.CALENDAR_SCOUT_KV, dailyCap)) {
+			const automated = detectAutomatedMessage(message.headers, message.from, env.FROM_EMAIL);
+			if (automated) {
+				console.log(JSON.stringify({ type: 'daily_cap_automated_dropped', reason: automated }));
+				return;
+			}
+			message.setReject(DAILY_CAP_REJECT_REASON);
+			console.log(JSON.stringify({ type: 'daily_cap_rejected' }));
+			ctx.waitUntil(onDailyCapReached(env, dailyCap, 'inbound_blocked'));
 			return;
 		}
 
@@ -180,7 +216,14 @@ async function processEmail(message: ForwardableEmailMessage, env: Env, messageI
 		return;
 	}
 
-	// 4. Call AI.
+	// 4. Call AI. Re-check the daily cap first: if it filled up while this message
+	// was being parsed, no reply can go out, so don't pay for a Gemini call.
+	const dailyCap = capConfigFromEnv(env);
+	if (await isReplyCapReached(env.CALENDAR_SCOUT_KV, dailyCap)) {
+		console.log(JSON.stringify({ type: 'daily_cap_skip_before_ai', senderHash }));
+		await onDailyCapReached(env, dailyCap, 'reply_blocked');
+		return;
+	}
 	const aiResponse = await callGeminiVisionAI(env.GEMINI_API_KEY, emailBody || emailSubject, mediaParts, receivedDate, {
 		source: 'production',
 	});
@@ -258,6 +301,7 @@ async function processEmail(message: ForwardableEmailMessage, env: Env, messageI
 			console.log('Circuit breaker tripped while sending report: ' + e.message);
 			return;
 		}
+		if (await handleDailyCapSendError(env, e)) return;
 		const processingTime = Date.now() - startTime;
 		const errMsg = e?.toString?.() || String(e);
 		logExecution(senderEmail, 'ERROR', 0, errMsg, processingTime);
@@ -318,6 +362,7 @@ async function sendFallbackGuarded(
 			await handleBreakerTrip(env, e);
 			return;
 		}
+		if (await handleDailyCapSendError(env, e)) return;
 		throw e;
 	}
 }
@@ -330,6 +375,7 @@ async function sendGmailDiagnosticGuarded(env: Env, recipient: string, originalS
 			await handleBreakerTrip(env, e);
 			return;
 		}
+		if (await handleDailyCapSendError(env, e)) return;
 		throw e;
 	}
 }
@@ -346,17 +392,13 @@ async function sendReport(
 ): Promise<void> {
 	const { subject: emailSubject, html } = buildReportEmail(events, subject, receivedDate, isFirstTime, aiSummary, includeFeedback);
 	try {
-		await sendEmail(env.CALENDAR_SCOUT_KV, env.RESEND_API_KEY, env.FROM_EMAIL, {
-			to: recipient,
-			subject: emailSubject,
-			html,
-			fromName: env.DISPLAY_NAME,
-		});
+		await sendUserReply(env, { to: recipient, subject: emailSubject, html, fromName: env.DISPLAY_NAME });
 	} catch (e: any) {
 		if (e instanceof CircuitBreakerTrippedError) {
 			await handleBreakerTrip(env, e);
 			return;
 		}
+		if (await handleDailyCapSendError(env, e)) return;
 		throw e;
 	}
 }
@@ -370,14 +412,87 @@ async function sendFallback(
 	kind: FallbackKind
 ): Promise<void> {
 	const { subject, html } = buildFallbackEmail(summary, isFirstTime, originalSubject, kind);
-	await sendEmail(env.CALENDAR_SCOUT_KV, env.RESEND_API_KEY, env.FROM_EMAIL, { to: recipient, subject, html, fromName: env.DISPLAY_NAME });
+	await sendUserReply(env, { to: recipient, subject, html, fromName: env.DISPLAY_NAME });
 }
 
 async function sendGmailDiagnostic(env: Env, recipient: string, originalSubject: string): Promise<void> {
 	const { subject, html } = buildGmailPermissionDiagnosticEmail(originalSubject);
-	await sendEmail(env.CALENDAR_SCOUT_KV, env.RESEND_API_KEY, env.FROM_EMAIL, { to: recipient, subject, html, fromName: env.DISPLAY_NAME });
+	await sendUserReply(env, { to: recipient, subject, html, fromName: env.DISPLAY_NAME });
 }
 
+
+/**
+ * Every reply to a sender goes through here: the circuit breaker + daily cap
+ * (sendEmail), then the daily-cap follow-ups — one early warning at ~75% of the
+ * day's reply budget, and one "limit reached" alert when the budget is used up.
+ */
+async function sendUserReply(env: Env, opts: SendEmailOptions): Promise<void> {
+	const dailyCap = capConfigFromEnv(env);
+	const count = await sendEmail(env.CALENDAR_SCOUT_KV, env.RESEND_API_KEY, env.FROM_EMAIL, opts, dailyCap);
+	await afterReplySent(env, dailyCap, count);
+}
+
+async function afterReplySent(env: Env, dailyCap: DailyCapConfig, count: number): Promise<void> {
+	if (!isCapEnabled(dailyCap)) return;
+	if (count >= replyBudget(dailyCap)) {
+		await onDailyCapReached(env, dailyCap, 'reply_budget_used', count);
+		return;
+	}
+	if (count >= warningThreshold(dailyCap) && (await claimOncePerDay(env.CALENDAR_SCOUT_KV, 'warning'))) {
+		console.log(JSON.stringify({ type: 'daily_send_cap_warning', count, replyBudget: replyBudget(dailyCap) }));
+		await sendAlert(env, 'daily_send_cap_warning', buildDailyCapWarningAlert(dailyCap, count));
+	}
+}
+
+/**
+ * The day's reply budget is used up (or Resend refused with its quota error). Fires
+ * the PostHog event and the alert to Ian once per UTC day (the Resend-refusal case
+ * has its own once-per-day latch). The alert is `critical` so it skips the hourly
+ * alert ceiling, and it may use the DAILY_ALERT_RESERVE that replies can't touch. When
+ * Resend itself is refusing, the alert can't be emailed at all; the log line, the
+ * PostHog event and GET /admin/status still show it.
+ */
+async function onDailyCapReached(env: Env, dailyCap: DailyCapConfig, trigger: DailyCapTrigger, knownCount?: number): Promise<void> {
+	try {
+		const kv = env.CALENDAR_SCOUT_KV;
+		if (!(await claimOncePerDay(kv, trigger === 'resend_quota' ? 'resend_quota' : 'cap_reached'))) return;
+		const count = knownCount ?? (await getDailySendCount(kv));
+		console.log(JSON.stringify({ type: 'daily_send_cap_tripped', trigger, count, limit: dailyCap.limit, replyBudget: replyBudget(dailyCap) }));
+		await capture(env.POSTHOG_API_KEY, 'calendar-scout-system', 'calendar_scout_daily_send_cap_tripped', {
+			trigger,
+			count,
+			limit: dailyCap.limit,
+			reply_budget: replyBudget(dailyCap),
+			alert_reserve: dailyCap.alertReserve,
+		});
+		await sendAlert(env, trigger === 'resend_quota' ? 'daily_send_cap_resend' : 'daily_send_cap', buildDailyCapReachedAlert(dailyCap, count, trigger), {
+			critical: true,
+		});
+	} catch (e) {
+		console.log('daily cap follow-up failed: ' + String(e));
+	}
+}
+
+/**
+ * Handles a send that the daily cap stopped (DailySendCapError) or that Resend
+ * refused with its quota error. Returns true when handled (the caller stops quietly;
+ * this was already logged + alerted), false for any other error.
+ */
+async function handleDailyCapSendError(env: Env, e: unknown): Promise<boolean> {
+	const dailyCap = capConfigFromEnv(env);
+	if (e instanceof DailySendCapError) {
+		console.log(JSON.stringify({ type: 'daily_cap_reply_blocked', count: e.count, limit: e.limit }));
+		await onDailyCapReached(env, dailyCap, 'reply_blocked');
+		return true;
+	}
+	if (e instanceof ResendSendError && e.quotaExceeded) {
+		// email-sender.ts has already set today's counter to the limit.
+		console.log(JSON.stringify({ type: 'resend_quota_refused', status: e.status }));
+		await onDailyCapReached(env, dailyCap, 'resend_quota');
+		return true;
+	}
+	return false;
+}
 
 /**
  * Error/slow alert to Ian. Since 2026-11-30 this goes through the alert budget

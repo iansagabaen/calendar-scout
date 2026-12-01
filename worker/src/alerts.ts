@@ -19,6 +19,7 @@
 // could both go out. That errs toward telling Ian, which is the right side to err on.
 
 import { sendEmailBypassingBreaker } from './email-sender';
+import { capConfigFromEnv, checkDailyAllowance } from './daily-send-cap';
 
 const ALERT_STATE_PREFIX = 'ALERT_STATE:';
 const ALERT_BUDGET_LOG_KEY = 'ALERT_BUDGET_LOG';
@@ -35,7 +36,7 @@ interface AlertState {
 	firstSuppressedAt?: number;
 }
 
-export type AlertOutcome = 'sent' | 'coalesced' | 'over_budget' | 'failed';
+export type AlertOutcome = 'sent' | 'coalesced' | 'over_budget' | 'daily_cap' | 'failed';
 
 export interface AlertContent {
 	subject: string;
@@ -110,6 +111,14 @@ export async function sendAlert(env: Env, key: string, content: AlertContent, op
 			return await holdBack('over_budget');
 		}
 
+		// Daily send cap (daily-send-cap.ts): alerts may use the whole DAILY_SEND_LIMIT,
+		// including the reserve replies can't touch, but not more. Held back (and
+		// counted for the next alert) rather than sent into a Resend refusal.
+		const dailyCap = capConfigFromEnv(env);
+		if (!(await checkDailyAllowance(kv, dailyCap, 'alert', now)).allowed) {
+			return await holdBack('daily_cap');
+		}
+
 		const body = content.body + heldBackNote(state, coalesceMs);
 		const html = `<pre style="font-family: monospace; white-space: pre-wrap;">${body}</pre>`;
 
@@ -120,7 +129,7 @@ export async function sendAlert(env: Env, key: string, content: AlertContent, op
 			kv.put(ALERT_BUDGET_LOG_KEY, JSON.stringify(budgetLog), { expirationTtl: 2 * 60 * 60 }),
 		]);
 
-		await sendEmailBypassingBreaker(env.RESEND_API_KEY, env.FROM_EMAIL, { to: env.MY_EMAIL, subject: content.subject, html });
+		await sendEmailBypassingBreaker(env.RESEND_API_KEY, env.FROM_EMAIL, { to: env.MY_EMAIL, subject: content.subject, html }, { kv, cfg: dailyCap });
 		return 'sent';
 	} catch (e) {
 		console.log(`Alert "${key}" failed to send: ${String(e)}`);

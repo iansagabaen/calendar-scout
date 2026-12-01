@@ -9,6 +9,9 @@
 //                             return diagnostics only (see below)
 //   GET  /admin/model-health — probe every model in the fallback chain with a tiny
 //                             request; per-model status + latency (stores nothing)
+//   GET  /admin/status      — today's outgoing-email count vs the daily cap
+//                             (daily-send-cap.ts); also included in smoke-test and
+//                             model-health output as `dailySends`
 //
 // Auth: a shared secret (ADMIN_SECRET, set via `wrangler secret put ADMIN_SECRET` —
 // never hardcoded) checked against either an `X-Admin-Secret` header or a `?secret=`
@@ -22,6 +25,7 @@ import { sendEmailBypassingBreaker } from './email-sender';
 import { buildManualPauseAlertEmail } from './email-templates';
 import { callGeminiVisionAI, MODELS } from './gemini';
 import { probeAllModels } from './model-health';
+import { capConfigFromEnv, getDailySendStatus } from './daily-send-cap';
 
 // Fixed tiny plain-text sample for /admin/smoke-test -- exists purely to prove
 // "API key valid, network path works, JSON parsing works" during a launch or
@@ -60,7 +64,7 @@ export async function handleAdminRequest(request: Request, env: Env): Promise<Re
 		try {
 			const pausedAt = new Date().toISOString();
 			const { subject, html } = buildManualPauseAlertEmail(pausedAt);
-			await sendEmailBypassingBreaker(env.RESEND_API_KEY, env.FROM_EMAIL, { to: env.MY_EMAIL, subject, html });
+			await sendEmailBypassingBreaker(env.RESEND_API_KEY, env.FROM_EMAIL, { to: env.MY_EMAIL, subject, html }, { kv: env.CALENDAR_SCOUT_KV, cfg: capConfigFromEnv(env) });
 		} catch (e) {
 			console.log('Failed to send manual-pause alert: ' + String(e));
 		}
@@ -74,6 +78,17 @@ export async function handleAdminRequest(request: Request, env: Env): Promise<Re
 		await setPaused(env.CALENDAR_SCOUT_KV, false);
 		const throttlesCleared = await clearRecipientThrottles(env.CALENDAR_SCOUT_KV);
 		return new Response(JSON.stringify({ paused: false, throttlesCleared }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+	}
+
+	// Today's outgoing-email count against the daily cap (daily-send-cap.ts, added
+	// 2026-12-01). Cheap: one KV read, no Gemini call, sends nothing. The same block
+	// is included in /admin/smoke-test and /admin/model-health.
+	if (url.pathname === '/admin/status' && request.method === 'GET') {
+		if (!checkSecret(request, env)) {
+			return new Response('Unauthorized', { status: 401 });
+		}
+		const dailySends = await getDailySendStatus(env.CALENDAR_SCOUT_KV, capConfigFromEnv(env));
+		return new Response(JSON.stringify({ checkedAt: new Date().toISOString(), dailySends }), { status: 200, headers: { 'Content-Type': 'application/json' } });
 	}
 
 	// On-demand version of the nightly model-health probe (model-health.ts): one tiny
@@ -92,6 +107,7 @@ export async function handleAdminRequest(request: Request, env: Env): Promise<Re
 				checkedAt: new Date().toISOString(),
 				tookMs: Date.now() - start,
 				models,
+				dailySends: await getDailySendStatus(env.CALENDAR_SCOUT_KV, capConfigFromEnv(env)),
 			}),
 			{ status: 200, headers: { 'Content-Type': 'application/json' } }
 		);
@@ -120,6 +136,7 @@ export async function handleAdminRequest(request: Request, env: Env): Promise<Re
 					modelVersion: result.modelVersion ?? null,
 					failures: result.failures ?? [],
 					tookMs: Date.now() - start,
+					dailySends: await getDailySendStatus(env.CALENDAR_SCOUT_KV, capConfigFromEnv(env)),
 				}),
 				{ status: 200, headers: { 'Content-Type': 'application/json' } }
 			);
