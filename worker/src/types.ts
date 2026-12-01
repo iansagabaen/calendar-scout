@@ -79,6 +79,15 @@ export interface GeminiResult {
 	// email" so index.ts can log it as ERROR and alert, instead of the silent
 	// NO_EVENTS path that hid the 2026-09-02 Covington failure.
 	error?: string;
+	// Diagnostics (never shown to users, never stored): which model produced the
+	// result, the version string Gemini reported serving it with (Google can
+	// silently route an old model name to a newer model, e.g. gemini-2.5-flash ->
+	// gemini-3.5-flash-lite from 2026-12-01), and one line per attempt that did
+	// not succeed. Added after the 2026-11-30 alert, whose error text named only
+	// the LAST model's failure. See research/2026-11-30-gemini-all-models-failed-investigation.md.
+	model?: string;
+	modelVersion?: string;
+	failures?: string[];
 }
 
 export type ExecutionStatus = 'SUCCESS' | 'NO_EVENTS' | 'FILTERED_OUT' | 'ERROR';

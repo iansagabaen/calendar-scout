@@ -101,20 +101,26 @@ Content: ${text}`;
 	const modelsToTry = options.forceModel ? [options.forceModel] : MODELS;
 	const source = options.source || 'unknown';
 
-	let lastFailure = 'no models attempted';
+	// Every failed attempt, in order, e.g. "gemini-2.5-flash#1: HTTP 503 (...)".
+	// The 2026-11-30 alert only ever showed the LAST model's failure as a bare
+	// "no usable response", which made the root cause undiagnosable from the
+	// alert alone. Now every model's actual reason reaches the alert.
+	const failures: string[] = [];
 	for (const modelName of modelsToTry) {
-		// Up to two attempts per model. A 200 whose body will not parse is retried
-		// once — Gemini is nondeterministic and a second call almost always returns
-		// clean JSON. A non-200 (e.g. a deprecated-model 404) or a thrown fetch is
-		// NOT retried; we move straight to the next model.
+		// Up to two attempts per model, retrying only failures that are plausibly
+		// transient: a 200 whose body will not parse or carried no text (Gemini is
+		// nondeterministic and a second call almost always returns clean JSON), a
+		// 429/5xx (overload, rate limit), or a dropped connection. A permanent
+		// error (e.g. a deprecated-model 404, a 400) or our own timeout is NOT
+		// retried; we move straight to the next model.
 		for (let attempt = 1; attempt <= 2; attempt++) {
 			const outcome = await callOneModel(apiKey, modelName, prompt, mediaParts, source);
-			if (outcome.status === 'ok') return outcome.result;
-			if (outcome.status === 'dead') {
-				lastFailure = `${modelName}: no usable response`;
-				break;
+			if (outcome.status === 'ok') {
+				return { ...outcome.result, model: modelName, modelVersion: outcome.modelVersion, failures };
 			}
-			lastFailure = `${modelName}: response was not valid JSON (attempt ${attempt}/2)`;
+			failures.push(`${modelName}#${attempt}: ${outcome.reason} (${outcome.ms}ms)`);
+			if (outcome.status === 'dead') break;
+			if (outcome.backoffMs) await sleep(outcome.backoffMs);
 		}
 	}
 
@@ -122,23 +128,71 @@ Content: ${text}`;
 	// email" (summary only) — that is exactly how the 2026-09-02 Covington
 	// failure hid for hours with no alert. Return an explicit `error` so the
 	// caller logs it as ERROR, alerts, and tells the user extraction failed.
-	console.log('AI Error: all models exhausted — ' + lastFailure);
+	const detail = failures.length ? failures.join('; ') : 'no models attempted';
+	console.log('AI Error: all models exhausted — ' + detail);
 	return {
 		events: [],
 		summary:
 			"I couldn't read that email this time — my text-extraction step didn't return a usable result. This is usually temporary: try forwarding it again in a few minutes, and if it keeps happening, paste the key dates into a plain email.",
-		error: 'all Gemini models failed: ' + lastFailure,
+		error: 'all Gemini models failed: ' + detail,
+		failures,
 	};
 }
 
+/** Per-request ceiling. There was no timeout at all before 2026-11-30, so a
+ * hung connection could stall an email indefinitely with no alert. Generous on
+ * purpose: real newsletters have taken up to ~60s end to end on
+ * gemini-2.5-flash with dynamic thinking, and a timeout that kills good-but-slow
+ * answers would be worse than none. */
+export const REQUEST_TIMEOUT_MS = 90_000;
+
+/** HTTP statuses worth one retry on the same model: rate limit and transient
+ * server-side errors. Everything else (400 bad request, 403 key problem, 404
+ * deprecated model) is permanent for this request. */
+const TRANSIENT_STATUSES = new Set([429, 500, 502, 503, 504]);
+
+/** Pause before retrying a 429/5xx on the same model. */
+export const RETRY_BACKOFF_MS = 1000;
+
 type ModelAttempt =
-	| { status: 'ok'; result: GeminiResult }
-	| { status: 'retryable' } // 200 received but body unusable — a retry may succeed
-	| { status: 'dead' }; // non-200 or fetch threw — move to the next model
+	| { status: 'ok'; result: GeminiResult; modelVersion?: string; ms: number }
+	| { status: 'retryable'; reason: string; ms: number; backoffMs?: number } // a retry may succeed
+	| { status: 'dead'; reason: string; ms: number }; // permanent for this model — move on
+
+function sleep(ms: number): Promise<void> {
+	return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/** Short, single-line, never-huge version of an error payload for alerts/logs. */
+function briefError(bodyText: string): string {
+	let msg = bodyText;
+	try {
+		const parsed = JSON.parse(bodyText);
+		msg = parsed?.error?.status ? `${parsed.error.status}: ${parsed.error.message ?? ''}` : parsed?.error?.message ?? bodyText;
+	} catch {
+		// not JSON — use raw text
+	}
+	return String(msg).replace(/\s+/g, ' ').trim().slice(0, 160);
+}
+
+/**
+ * Joins the answer text from a Gemini response. Reads EVERY part of the first
+ * candidate, not just parts[0], and skips parts flagged `thought: true`. Gemini
+ * 3.x models (which gemini-2.5-flash is routed to from 2026-12-01) can put
+ * thought / signature parts ahead of the answer or split the answer across
+ * parts; reading only parts[0].text would then look like "no text".
+ */
+export function extractResponseText(data: any): string {
+	const parts: any[] = data?.candidates?.[0]?.content?.parts ?? [];
+	return parts
+		.filter((p) => p && typeof p.text === 'string' && p.thought !== true)
+		.map((p) => p.text)
+		.join('');
+}
 
 /**
  * One request to one model. Logs the same `gemini_usage` / `gemini_error` /
- * `AI Error:` lines the inline loop used to, and never throws.
+ * `AI Error:` lines as before (plus finishReason / modelVersion), and never throws.
  */
 async function callOneModel(
 	apiKey: string,
@@ -147,6 +201,9 @@ async function callOneModel(
 	mediaParts: MediaPart[],
 	source: string
 ): Promise<ModelAttempt> {
+	const started = Date.now();
+	const controller = new AbortController();
+	const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
 	try {
 		const url = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${apiKey}`;
 		const payload = {
@@ -161,10 +218,21 @@ async function callOneModel(
 			method: 'POST',
 			headers: { 'Content-Type': 'application/json' },
 			body: JSON.stringify(payload),
+			signal: controller.signal,
 		});
 
 		if (response.status === 200) {
-			const data = (await response.json()) as any;
+			let data: any;
+			try {
+				data = await response.json();
+			} catch (bodyErr) {
+				// A 200 whose body was cut off or isn't JSON at all (connection
+				// dropped mid-body). Previously this fell into the outer catch and
+				// was reported as a dead model.
+				const reason = `200 but body unreadable (${String(bodyErr).slice(0, 100)})`;
+				console.log(`AI Error: ${modelName} ${reason}`);
+				return { status: 'retryable', reason, ms: Date.now() - started };
+			}
 
 			// Every Gemini response includes real token counts -- log them instead
 			// of discarding them, so cost is attributable to what triggered the
@@ -172,29 +240,45 @@ async function callOneModel(
 			// doesn't have enabled). Cheap: one structured line into the same
 			// Workers Logs sink logExecution() already writes to.
 			const usage = data.usageMetadata || {};
+			const finishReason = data?.candidates?.[0]?.finishReason ?? null;
+			const modelVersion = typeof data?.modelVersion === 'string' ? data.modelVersion : undefined;
 			console.log(
 				JSON.stringify({
 					type: 'gemini_usage',
 					timestamp: new Date().toISOString(),
 					source,
 					model: modelName,
+					modelVersion: modelVersion ?? null,
+					finishReason,
 					promptTokenCount: usage.promptTokenCount ?? null,
 					candidatesTokenCount: usage.candidatesTokenCount ?? null,
+					thoughtsTokenCount: usage.thoughtsTokenCount ?? null,
 					totalTokenCount: usage.totalTokenCount ?? null,
 					hadMediaParts: mediaParts.length > 0,
+					ms: Date.now() - started,
 				})
 			);
 
-			const aiText = data?.candidates?.[0]?.content?.parts?.[0]?.text;
-			if (typeof aiText !== 'string' || !aiText.trim()) {
-				console.log(`AI Error: 200 response from ${modelName} had no text candidate`);
-				return { status: 'retryable' };
+			const aiText = extractResponseText(data);
+			if (!aiText.trim()) {
+				const blockReason = data?.promptFeedback?.blockReason;
+				const reason =
+					`200 but no answer text (finishReason=${finishReason ?? 'none'}` +
+					(blockReason ? `, blockReason=${blockReason}` : '') +
+					(!data?.candidates?.length ? ', no candidates' : '') +
+					')';
+				console.log(`AI Error: ${modelName} ${reason}`);
+				return { status: 'retryable', reason, ms: Date.now() - started };
 			}
 			try {
-				return { status: 'ok', result: extractJson(aiText) as GeminiResult };
+				return { status: 'ok', result: extractJson(aiText) as GeminiResult, modelVersion, ms: Date.now() - started };
 			} catch (parseErr) {
 				console.log('AI Error: ' + String(parseErr));
-				return { status: 'retryable' };
+				return {
+					status: 'retryable',
+					reason: `200 but response was not valid JSON (finishReason=${finishReason ?? 'none'})`,
+					ms: Date.now() - started,
+				};
 			}
 		}
 
@@ -215,9 +299,22 @@ async function callOneModel(
 				body: bodyText.slice(0, 300),
 			})
 		);
-		return { status: 'dead' };
-	} catch (e) {
+		const reason = `HTTP ${response.status} ${briefError(bodyText)}`.trim();
+		if (TRANSIENT_STATUSES.has(response.status)) {
+			return { status: 'retryable', reason, ms: Date.now() - started, backoffMs: RETRY_BACKOFF_MS };
+		}
+		return { status: 'dead', reason, ms: Date.now() - started };
+	} catch (e: any) {
+		const ms = Date.now() - started;
+		if (controller.signal.aborted) {
+			const reason = `no reply within ${REQUEST_TIMEOUT_MS / 1000}s (timed out)`;
+			console.log(`AI Error: ${modelName} ${reason}`);
+			return { status: 'dead', reason, ms };
+		}
+		const reason = `request failed: ${String(e).slice(0, 120)}`;
 		console.log('AI Error: ' + String(e));
-		return { status: 'dead' };
+		return { status: 'retryable', reason, ms };
+	} finally {
+		clearTimeout(timer);
 	}
 }

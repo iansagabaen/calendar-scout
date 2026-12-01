@@ -4,6 +4,8 @@
 //   POST /admin/pause       — sets SYSTEM_PAUSED=true, sends a "manually paused" alert
 //   POST /admin/resume      — clears SYSTEM_PAUSED
 //   GET  /admin/smoke-test  — cheap end-to-end plumbing check (see below)
+//   POST /admin/extract     — run the production extraction on posted text and
+//                             return diagnostics only (see below)
 //
 // Auth: a shared secret (ADMIN_SECRET, set via `wrangler secret put ADMIN_SECRET` —
 // never hardcoded) checked against either an `X-Admin-Secret` header or a `?secret=`
@@ -25,6 +27,9 @@ import { callGeminiVisionAI, MODELS } from './gemini';
 // (projects.md) this was added in response to: verifying each migration step
 // by sending real emails through the full pipeline, on the default (priciest)
 // model, added up across a whole day.
+/** Upper bound on /admin/extract input (a long newsletter is ~10-40k chars). */
+const MAX_EXTRACT_CHARS = 200_000;
+
 const SMOKE_TEST_CONTENT = 'Team standup tomorrow at 10am in the main conference room.';
 
 function checkSecret(request: Request, env: Env): boolean {
@@ -82,7 +87,14 @@ export async function handleAdminRequest(request: Request, env: Env): Promise<Re
 				source: 'manual_smoke_test',
 			});
 			return new Response(
-				JSON.stringify({ ok: (result.events?.length ?? 0) > 0, eventCount: result.events?.length ?? 0, tookMs: Date.now() - start }),
+				JSON.stringify({
+					ok: (result.events?.length ?? 0) > 0,
+					eventCount: result.events?.length ?? 0,
+					model: result.model ?? null,
+					modelVersion: result.modelVersion ?? null,
+					failures: result.failures ?? [],
+					tookMs: Date.now() - start,
+				}),
 				{ status: 200, headers: { 'Content-Type': 'application/json' } }
 			);
 		} catch (e: any) {
@@ -91,6 +103,50 @@ export async function handleAdminRequest(request: Request, env: Env): Promise<Re
 				headers: { 'Content-Type': 'application/json' },
 			});
 		}
+	}
+
+	// Diagnostic replay of the PRODUCTION extraction path (same prompt, same
+	// fallback chain, same retries) on posted text, so a failing real email can
+	// be re-run against real Gemini without re-forwarding it (which would send
+	// mail and count toward the circuit breaker). Added 2026-11-30 after the
+	// "all Gemini models failed" alert; see
+	// research/2026-11-30-gemini-all-models-failed-investigation.md.
+	// Stores NOTHING and returns NO content: only counts, model names, per-attempt
+	// failure reasons and timing. Body: {"text": "...", "emailDate"?: "...",
+	// "forceModel"?: "gemini-..."} (forceModel tests one model alone).
+	if (url.pathname === '/admin/extract' && request.method === 'POST') {
+		if (!checkSecret(request, env)) {
+			return new Response('Unauthorized', { status: 401 });
+		}
+		let body: any;
+		try {
+			body = await request.json();
+		} catch {
+			return new Response(JSON.stringify({ error: 'body must be JSON: {"text": "..."}' }), { status: 400, headers: { 'Content-Type': 'application/json' } });
+		}
+		const text = typeof body?.text === 'string' ? body.text : '';
+		if (!text.trim() || text.length > MAX_EXTRACT_CHARS) {
+			return new Response(JSON.stringify({ error: `text is required and must be at most ${MAX_EXTRACT_CHARS} characters` }), {
+				status: 400,
+				headers: { 'Content-Type': 'application/json' },
+			});
+		}
+		const forceModel = typeof body?.forceModel === 'string' && /^gemini-[a-z0-9.\-]+$/.test(body.forceModel) ? body.forceModel : undefined;
+		const emailDate = typeof body?.emailDate === 'string' ? body.emailDate.slice(0, 40) : '';
+		const start = Date.now();
+		const result = await callGeminiVisionAI(env.GEMINI_API_KEY, text, [], emailDate, { source: 'admin_extract', forceModel });
+		return new Response(
+			JSON.stringify({
+				ok: (result.events?.length ?? 0) > 0,
+				eventCount: result.events?.length ?? 0,
+				model: result.model ?? null,
+				modelVersion: result.modelVersion ?? null,
+				failures: result.failures ?? [],
+				error: result.error ?? null,
+				tookMs: Date.now() - start,
+			}),
+			{ status: 200, headers: { 'Content-Type': 'application/json' } }
+		);
 	}
 
 	return new Response('Not found', { status: 404 });

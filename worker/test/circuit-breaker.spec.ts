@@ -317,3 +317,78 @@ describe('admin pause/resume endpoints', () => {
 		expect(res.status).toBe(404);
 	});
 });
+
+describe('/admin/extract — diagnostic replay of the production extraction', () => {
+	beforeEach(() => {
+		env.ADMIN_SECRET = 'test-admin-secret';
+	});
+	afterEach(() => {
+		vi.restoreAllMocks();
+	});
+
+	it('rejects a request without the correct secret and never calls Gemini', async () => {
+		global.fetch = vi.fn(async () => {
+			throw new Error('should not fetch');
+		}) as any;
+		const ctx = createExecutionContext();
+		const req = new Request('https://worker.example/admin/extract', { method: 'POST', body: JSON.stringify({ text: 'Party Dec 4 at 5pm' }) });
+		const res = await worker.fetch!(req, env, ctx);
+		expect(res.status).toBe(401);
+		expect(global.fetch).not.toHaveBeenCalled();
+	});
+
+	it('returns counts, model and per-attempt failures only, never the extracted content, and sends no email', async () => {
+		const urls: string[] = [];
+		global.fetch = vi.fn(async (url: any) => {
+			const u = String(url);
+			urls.push(u);
+			if (u.includes('generativelanguage.googleapis.com')) {
+				if (u.includes('gemini-2.5-flash:')) {
+					return new Response('{"error":{"code":503,"status":"UNAVAILABLE","message":"overloaded"}}', { status: 503 });
+				}
+				return new Response(
+					JSON.stringify({
+						modelVersion: 'gemini-2.5-flash-lite',
+						candidates: [{ content: { parts: [{ text: JSON.stringify({ events: [{ Title: 'Secret Party', Date: 'Dec 4, 2026' }], summary: 'private summary' }) }] } }],
+					}),
+					{ status: 200 }
+				);
+			}
+			throw new Error('Unexpected fetch to ' + u);
+		}) as any;
+
+		const ctx = createExecutionContext();
+		const req = new Request('https://worker.example/admin/extract', {
+			method: 'POST',
+			headers: { 'X-Admin-Secret': 'test-admin-secret' },
+			body: JSON.stringify({ text: 'Secret Party Dec 4 at 5pm' }),
+		});
+		const res = await worker.fetch!(req, env, ctx);
+		await waitOnExecutionContext(ctx);
+
+		expect(res.status).toBe(200);
+		const raw = await res.text();
+		expect(raw).not.toContain('Secret Party');
+		expect(raw).not.toContain('private summary');
+		const body = JSON.parse(raw);
+		expect(body.ok).toBe(true);
+		expect(body.eventCount).toBe(1);
+		expect(body.model).toBe('gemini-2.5-flash-lite');
+		expect(body.modelVersion).toBe('gemini-2.5-flash-lite');
+		expect(body.failures).toHaveLength(2);
+		expect(body.failures[0]).toContain('HTTP 503');
+		expect(urls.some((u) => u.includes('api.resend.com'))).toBe(false);
+	});
+
+	it('rejects an empty body with 400', async () => {
+		const ctx = createExecutionContext();
+		const req = new Request('https://worker.example/admin/extract', {
+			method: 'POST',
+			headers: { 'X-Admin-Secret': 'test-admin-secret' },
+			body: JSON.stringify({ text: '   ' }),
+		});
+		const res = await worker.fetch!(req, env, ctx);
+		expect(res.status).toBe(400);
+	});
+});
+
